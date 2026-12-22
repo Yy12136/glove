@@ -1,0 +1,155 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b827394..948f7ba 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -426,8 +426,10 @@ if(realsense2_FOUND)
+   # Keep this relaxation local to the two T265 tools.
+   if(UNIX AND NOT APPLE)
+     find_library(UDEV_LIB udev REQUIRED)
+-    target_link_libraries(basalt_rs_t265_record "${UDEV_LIB}")
+-    target_link_libraries(basalt_rs_t265_vio "${UDEV_LIB}")
++    # librealsense links libusb statically. Attach udev to its imported target
++    # so the linker sees udev after libusb instead of before it.
++    set_property(TARGET realsense2::realsense2 APPEND
++                 PROPERTY INTERFACE_LINK_LIBRARIES "${UDEV_LIB}")
+     target_link_options(basalt_rs_t265_record PRIVATE "LINKER:--allow-multiple-definition")
+     target_link_options(basalt_rs_t265_vio PRIVATE "LINKER:--allow-multiple-definition")
+   elseif(APPLE)
+diff --git a/src/vio.cpp b/src/vio.cpp
+index 0f6e9a2..56b8916 100644
+--- a/src/vio.cpp
++++ b/src/vio.cpp
+@@ -36,7 +36,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ #include <algorithm>
+ #include <chrono>
+ #include <condition_variable>
++#include <fstream>
++#include <iomanip>
+ #include <iostream>
++#include <unordered_map>
+ #include <thread>
+ 
+ #include <fmt/format.h>
+@@ -220,6 +223,7 @@ int main(int argc, char** argv) {
+   std::string config_path;
+   std::string result_path;
+   std::string trajectory_fmt;
++  std::string feature_tracks_path;
+   bool trajectory_groundtruth;
+   int num_threads = 0;
+   bool use_imu = true;
+@@ -249,6 +253,8 @@ int main(int argc, char** argv) {
+   app.add_option("--step-by-step", step_by_step, "Path to config file.");
+   app.add_option("--save-trajectory", trajectory_fmt,
+                  "Save trajectory. Supported formats <tum, euroc, kitti>");
++  app.add_option("--save-feature-tracks", feature_tracks_path,
++                 "Export actual optical-flow observations and active landmark projections to CSV.");
+   app.add_option("--save-groundtruth", trajectory_groundtruth,
+                  "In addition to trajectory, save also ground turth");
+   app.add_option("--use-imu", use_imu, "Use IMU.");
+@@ -263,6 +269,24 @@ int main(int argc, char** argv) {
+     return app.exit(e);
+   }
+ 
++  std::ofstream feature_tracks, feature_frames;
++  if (!feature_tracks_path.empty()) {
++    if (std::ifstream(feature_tracks_path).good() ||
++        std::ifstream(feature_tracks_path + ".frames.csv").good()) {
++      std::cerr << "Refusing to overwrite feature export\n";
++      return 1;
++    }
++    feature_tracks.open(feature_tracks_path);
++    feature_frames.open(feature_tracks_path + ".frames.csv");
++    if (!feature_tracks || !feature_frames) {
++      std::cerr << "Cannot open feature export\n";
++      return 1;
++    }
++    feature_tracks << std::setprecision(9);
++    feature_tracks << "timestamp_ns,camera_slot,feature_id,x_px,y_px,has_landmark_projection,projection_x_px,projection_y_px\n";
++    feature_frames << "timestamp_ns,camera_slot,flow_observations,landmark_observations\n";
++  }
++
+   // global thread limit is in effect until global_control object is destroyed
+   std::unique_ptr<tbb::global_control> tbb_global_control;
+   if (num_threads > 0) {
+@@ -314,7 +338,7 @@ int main(int argc, char** argv) {
+     vio->initialize(Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
+ 
+     opt_flow_ptr->output_queue = &vio->vision_data_queue;
+-    if (show_gui) vio->out_vis_queue = &out_vis_queue;
++    if (show_gui || !feature_tracks_path.empty()) vio->out_vis_queue = &out_vis_queue;
+     vio->out_state_queue = &out_state_queue;
+   }
+ 
+@@ -346,15 +370,41 @@ int main(int argc, char** argv) {
+ 
+   std::shared_ptr<std::thread> t3;
+ 
+-  if (show_gui)
++  if (show_gui || !feature_tracks_path.empty())
+     t3.reset(new std::thread([&]() {
+       basalt::VioVisualizationData::Ptr data;
+ 
+-      while (!terminate) {
++      // Drain through the estimator's final sentinel, including its last frame.
++      while (true) {
+         out_vis_queue.pop(data);
+ 
+         if (data.get()) {
+-          vis_map[data->t_ns] = data;
++          if (show_gui) vis_map[data->t_ns] = data;
++          if (!feature_tracks_path.empty() && data->opt_flow_res) {
++            for (size_t cam = 0; cam < data->opt_flow_res->observations.size(); ++cam) {
++              std::unordered_map<size_t, Eigen::Vector2d> projections;
++              if (cam < data->projections.size())
++                for (const auto& p : data->projections[cam])
++                  projections.emplace(static_cast<size_t>(p[3]), p.head<2>());
++              size_t active = 0;
++              const auto& observations = data->opt_flow_res->observations[cam];
++              for (const auto& kv : observations) {
++                const auto xy = kv.second.translation();
++                const auto found = projections.find(kv.first);
++                const bool has_projection = found != projections.end();
++                active += has_projection;
++                feature_tracks << data->t_ns << ',' << cam << ',' << kv.first
++                               << ',' << xy[0] << ',' << xy[1] << ',' << has_projection;
++                if (has_projection)
++                  feature_tracks << ',' << found->second[0] << ',' << found->second[1];
++                else
++                  feature_tracks << ",,";
++                feature_tracks << '\n';
++              }
++              feature_frames << data->t_ns << ',' << cam << ',' << observations.size()
++                             << ',' << active << '\n';
++            }
++          }
+         } else {
+           break;
+         }
+@@ -612,6 +662,14 @@ int main(int argc, char** argv) {
+ 
+   // join other threads
+   if (t3) t3->join();
++  if (!feature_tracks_path.empty()) {
++    feature_tracks.flush();
++    feature_frames.flush();
++    if (!feature_tracks || !feature_frames) {
++      std::cerr << "Feature export write failed\n";
++      return 1;
++    }
++  }
+   t4.join();
+   if (t5) t5->join();
+ 
+diff --git a/vcpkg/ports/realsense2/portfile.cmake b/vcpkg/ports/realsense2/portfile.cmake
+index 005676d..216f696 100644
+--- a/vcpkg/ports/realsense2/portfile.cmake
++++ b/vcpkg/ports/realsense2/portfile.cmake
+@@ -7,6 +7,7 @@ vcpkg_from_github(
+     PATCHES
+         fix_openni2.patch
+         fix_macos_arm64_flags.patch
++        fix-gcc11-curly-quotes.patch
+ )
+ 
+ file(COPY "${SOURCE_PATH}/src/win7/drivers/IntelRealSense_D400_series_win7.inf" DESTINATION "${SOURCE_PATH}")
